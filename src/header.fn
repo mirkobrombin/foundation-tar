@@ -1,0 +1,244 @@
+package tar
+
+import std.bytes
+import std.text
+import texts
+
+// Marks a regular file.
+fn RegularKind() u64 {
+    48
+}
+
+// Marks a hard link.
+fn LinkKind() u64 {
+    49
+}
+
+// Marks a symbolic link.
+fn SymbolicLinkKind() u64 {
+    50
+}
+
+// Marks a character device.
+fn CharacterKind() u64 {
+    51
+}
+
+// Marks a block device.
+fn BlockKind() u64 {
+    52
+}
+
+// Marks a directory.
+fn DirectoryKind() u64 {
+    53
+}
+
+// Marks a named pipe.
+fn FifoKind() u64 {
+    54
+}
+
+// Marks a PAX header that applies to every later entry.
+fn GlobalKind() u64 {
+    103
+}
+
+// One entry of an archive, with the fields of Go's tar.Header that a
+// file on Linux fills.
+struct Header {
+    // Names the entry; a directory ends in a slash.
+    Name String
+    // Holds the target of a link.
+    Linkname String
+    // Holds the type flag byte: RegularKind, DirectoryKind and the rest.
+    Kind u64
+    // Holds the permission and set-id bits.
+    Mode i64
+    // Counts the bytes of content.
+    Size i64
+    // Holds the user id of the owner.
+    User i64
+    // Holds the group id.
+    Group i64
+    // Names the owner.
+    UserName String
+    // Names the group.
+    GroupName String
+    // Holds the seconds of the last change since 1970 UTC.
+    ModifiedSeconds i64
+    // Holds the nanoseconds within that second.
+    ModifiedNanoseconds i64
+    // Holds the major number of a device.
+    DeviceMajor i64
+    // Holds the minor number of a device.
+    DeviceMinor i64
+}
+
+// Makes a header with every number zero and every text empty.
+fn Empty() Header {
+    Header {
+        Name = ""
+        Linkname = ""
+        Kind = 48
+        Mode = 0
+        Size = 0
+        User = 0
+        Group = 0
+        UserName = ""
+        GroupName = ""
+        ModifiedSeconds = 0
+        ModifiedNanoseconds = 0
+        DeviceMajor = 0
+        DeviceMinor = 0
+    }
+}
+
+// Makes a copy of a header.
+fn copyHeader(header Header) Header {
+    Header {
+        Name = text.Copy(header.Name)
+        Linkname = text.Copy(header.Linkname)
+        Kind = header.Kind
+        Mode = header.Mode
+        Size = header.Size
+        User = header.User
+        Group = header.Group
+        UserName = text.Copy(header.UserName)
+        GroupName = text.Copy(header.GroupName)
+        ModifiedSeconds = header.ModifiedSeconds
+        ModifiedNanoseconds = header.ModifiedNanoseconds
+        DeviceMajor = header.DeviceMajor
+        DeviceMinor = header.DeviceMinor
+    }
+}
+
+// Tells why an archive could not be read or written.
+enum Error {
+    // A header is malformed.
+    Header
+    // A header field or a special file is too long.
+    FieldTooLong
+    // The archive ends inside an entry.
+    UnexpectedEnd
+    // More content was given than the header announced.
+    TooLong
+    // The previous entry was not written whole.
+    Missed(count i64)
+    // A header cannot be encoded, and why, in Go's words.
+    Encode(reason String)
+    // The source or sink failed, and why.
+    Source(reason String)
+}
+
+// Says what went wrong in the words of Go's archive/tar.
+fn Describe(error Error) String {
+    match error {
+        Header: "archive/tar: invalid tar header"
+        FieldTooLong: "archive/tar: header field too long"
+        UnexpectedEnd: "unexpected EOF"
+        TooLong: "archive/tar: write too long"
+        Missed(count): {
+            "archive/tar: missed writing " + decimal(count) + " bytes"
+        }
+        Encode(reason): text.Copy(reason)
+        Source(reason): text.Copy(reason)
+    }
+}
+
+// Reports whether an entry of this kind carries no content.
+fn headerOnly(kind u64) bool {
+    kind >= 49 && kind <= 54
+}
+
+fn decimal(value i64) String {
+    if value < 0 return "-" + digits(0 - value, 10)
+    digits(value, 10)
+}
+
+fn digits(value i64, base i64) String {
+    if value == 0 return "0"
+    var out = ""
+    var rest = value
+    while rest > 0 {
+        const digit = rest % base
+        const at = unsigned(digit)
+        out = texts.Slice("0123456789", at, at + 1) + out
+        rest = rest / base
+    }
+    out
+}
+
+fn unsigned(value i64) u64 {
+    const wide = u64.From(value) else {
+        return 0
+    }
+    wide
+}
+
+fn signed(value u64) i64 {
+    const narrow = i64.From(value) else {
+        return 0
+    }
+    narrow
+}
+
+fn isASCII(value String) bool {
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        const code = texts.ByteAt(value, index)
+        if code >= 128 || code == 0 return false
+        index += 1
+    }
+    true
+}
+
+fn hasNUL(value String) bool {
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        if texts.ByteAt(value, index) == 0 return true
+        index += 1
+    }
+    false
+}
+
+// Keeps only the ASCII characters but NUL, as Go's toASCII does.
+fn toASCII(value String) String {
+    if isASCII(value) return text.Copy(value)
+    var out = ""
+    var start u64 = 0
+    var index u64 = 0
+    const size = text.ByteLen(value)
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if code >= 128 || code == 0 {
+            out += texts.Slice(value, start, index)
+            start = index + 1
+        }
+        index += 1
+    }
+    out + texts.Slice(value, start, size)
+}
+
+fn zeros(count u64) own bytes.Bytes {
+    const builder = bytes.NewBuilder(count) else {
+        panic("tar: cannot allocate a buffer")
+    }
+    var out = builder
+    var index u64 = 0
+    while index < count {
+        out.WriteByte(0) else {
+            panic("tar: cannot fill a buffer")
+        }
+        index += 1
+    }
+    const done = out.Finish() else {
+        panic("tar: cannot finish a buffer")
+    }
+    done
+}
+
+// Counts the zero bytes that bring a size to a whole block.
+fn padding(size i64) i64 {
+    (0 - size) & 511
+}

@@ -1,0 +1,617 @@
+package tar
+
+import std.bytes
+import std.text
+import texts
+
+// Builds one 512-byte header block field by field.
+struct block {
+    out own bytes.Builder
+
+    fn text(&self, value String, size u64) void {
+        const length = text.ByteLen(value)
+        var index u64 = 0
+        while index < size {
+            var code u64 = 0
+            if index < length {
+                code = texts.ByteAt(value, index)
+            }
+            self.byte(code)
+            index += 1
+        }
+    }
+
+    fn byte(&self, value u64) void {
+        self.out.WriteByte(value) else {
+            panic("tar: cannot write a header block")
+        }
+    }
+
+    fn set(&self, at u64, value u64) void {
+        self.out.SetByte(at, value) else {
+            panic("tar: cannot write a header block")
+        }
+    }
+
+    fn finish(&self) own bytes.Bytes {
+        const done = self.out.Finish() else {
+            panic("tar: cannot finish a header block")
+        }
+        done
+    }
+}
+
+fn newBlock() own block {
+    const builder = bytes.NewBuilder(512) else {
+        panic("tar: cannot allocate a header block")
+    }
+    own block { out = builder }
+}
+
+// Lays a text into a field as Go's formatString does: cut to the field,
+// NUL after it when there is room, and a cut name that would end in a
+// slash ends at the last component instead.
+fn fieldText(value String, size u64) String {
+    const length = text.ByteLen(value)
+    if length < size return text.Copy(value) + "\0"
+    if length == size return text.Copy(value)
+    const cut = texts.Slice(value, 0, size)
+    if texts.ByteAt(cut, size - 1) != 47 return cut
+    var keep = size - 1
+    while keep > 0 && texts.ByteAt(cut, keep - 1) == 47 {
+        keep -= 1
+    }
+    texts.Slice(cut, 0, keep) + "\0" + texts.Slice(cut, keep + 1, size)
+}
+
+fn fitsOctal(size u64, value i64) bool {
+    if value < 0 return false
+    if size >= 22 return true
+    const bits = (size - 1) * 3
+    value < (1 << signed(bits))
+}
+
+fn fitsBase256(size u64, value i64) bool {
+    if size >= 9 return true
+    const bits = signed((size - 1) * 8)
+    value >= 0 - (1 << bits) && value < (1 << bits)
+}
+
+fn octalText(value i64, size u64) String {
+    var number = value
+    if !fitsOctal(size, number) {
+        number = 0
+    }
+    var out = digits(number, 8)
+    while text.ByteLen(out) + 1 < size {
+        out = "0" + out
+    }
+    out
+}
+
+// A field of a header block: the text it holds, or a base-256 number.
+struct field {
+    value String
+    binary bool
+    number i64
+}
+
+fn textField(value String) field {
+    field { value = text.Copy(value) binary = false number = 0 }
+}
+
+fn octalField(value i64, size u64) field {
+    textField(fieldText(octalText(value, size), size))
+}
+
+fn numericField(value i64, size u64) field {
+    if fitsOctal(size, value) return octalField(value, size)
+    if fitsBase256(size, value) {
+        return field { value = "" binary = true number = value }
+    }
+    octalField(0, size)
+}
+
+fn putField(&out block, part field, size u64) void {
+    if !part.binary {
+        out.text(part.value, size)
+        return
+    }
+    var index u64 = 0
+    while index < size {
+        const shift = signed((size - 1 - index) * 8)
+        var code = unsigned((part.number >> shift) & 255)
+        if index == 0 {
+            code = code | 128
+        }
+        out.byte(code)
+        index += 1
+    }
+}
+
+// The values of a header block before it is laid out.
+struct layout {
+    kind u64
+    name String
+    linkname String
+    mode field
+    user field
+    group field
+    size field
+    modified field
+    userName String
+    groupName String
+    major field
+    minor field
+    magic String
+    prefix String
+}
+
+// Reads a byte of a block; the eight bytes from blank on read as spaces,
+// as the checksum field does while it is summed.
+fn byteAt(content bytes.Bytes, index u64, blank u64) u64 {
+    if index >= blank && index < blank + 8 return 32
+    const code = content.At(index) else {
+        panic("tar: short header block")
+    }
+    code
+}
+
+fn checksumOf(content bytes.Bytes) u64 {
+    var sum u64 = 0
+    var index u64 = 0
+    while index < 512 {
+        sum += byteAt(content, index, 148)
+        index += 1
+    }
+    sum
+}
+
+fn layOut(shape layout) own bytes.Bytes {
+    var out = newBlock()
+    out.text(shape.name, 100)
+    putField(&out, shape.mode, 8)
+    putField(&out, shape.user, 8)
+    putField(&out, shape.group, 8)
+    putField(&out, shape.size, 12)
+    putField(&out, shape.modified, 12)
+    out.text("        ", 8)
+    out.byte(shape.kind)
+    out.text(shape.linkname, 100)
+    out.text(shape.magic, 8)
+    out.text(shape.userName, 32)
+    out.text(shape.groupName, 32)
+    putField(&out, shape.major, 8)
+    putField(&out, shape.minor, 8)
+    out.text(shape.prefix, 155)
+    out.text("", 12)
+    const content = out.finish()
+    const sum = octalText(signed(checksumOf(content)), 7)
+    var stamped = newBlock()
+    var index u64 = 0
+    while index < 512 {
+        var code = byteAt(content, index, 512)
+        if index >= 148 && index < 154 {
+            code = texts.ByteAt(sum, index - 148)
+        }
+        if index == 154 {
+            code = 0
+        }
+        if index == 155 {
+            code = 32
+        }
+        stamped.byte(code)
+        index += 1
+    }
+    stamped.finish()
+}
+
+fn ustarMagic() String {
+    "ustar\0" + "00"
+}
+
+fn gnuMagic() String {
+    "ustar  \0"
+}
+
+// Splits a long ASCII name into a USTAR prefix and name, as Go's
+// splitUSTARPath does; the prefix is empty when it cannot.
+fn splitName(name String) texts.List {
+    var parts = texts.NewList()
+    var length = text.ByteLen(name)
+    if length <= 100 || !isASCII(name) return parts
+    if length > 156 {
+        length = 156
+    }
+    if length < 156 && texts.ByteAt(name, length - 1) == 47 {
+        length -= 1
+    }
+    var slash = length
+    var found = false
+    while slash > 0 {
+        slash -= 1
+        if texts.ByteAt(name, slash) == 47 {
+            found = true
+            break
+        }
+    }
+    if !found return parts
+    const suffix = text.ByteLen(name) - slash - 1
+    if slash == 0 || suffix > 100 || suffix == 0 || slash > 155 return parts
+    parts.Append(texts.Slice(name, 0, slash))
+    parts.Append(texts.Slice(name, slash + 1, text.ByteLen(name)))
+    parts
+}
+
+// Writes one PAX record as Go's formatPAXRecord does.
+fn paxRecord(key String, value String) String {
+    const base = text.ByteLen(key) + text.ByteLen(value) + 3
+    const size = base + text.ByteLen(digits(signed(base), 10))
+    var record = digits(signed(size), 10) + " " + key + "=" + value + "\n"
+    if text.ByteLen(record) != size {
+        const length = digits(signed(text.ByteLen(record)), 10)
+        record = length + " " + key + "=" + value + "\n"
+    }
+    record
+}
+
+// Names the PAX header file of an entry as Go does.
+fn paxName(name String) String {
+    var slash = text.ByteLen(name)
+    while slash > 0 && texts.ByteAt(name, slash - 1) != 47 {
+        slash -= 1
+    }
+    const directory = texts.Slice(name, 0, slash)
+    const file = texts.Slice(name, slash, text.ByteLen(name))
+    var parts = texts.NewList()
+    parts.Append($directory)
+    parts.Append("PaxHeaders.0")
+    parts.Append($file)
+    texts.JoinPath(parts)
+}
+
+fn rawFile(name String, data String, kind u64, magic String) own bytes.Bytes {
+    var short = toASCII(name)
+    if text.ByteLen(short) > 100 {
+        short = texts.Slice(short, 0, 100)
+    }
+    while short != "" && texts.ByteAt(short, text.ByteLen(short) - 1) == 47 {
+        short = texts.Slice(short, 0, text.ByteLen(short) - 1)
+    }
+    const shape = layout {
+        kind = kind
+        name = fieldText(short, 100)
+        linkname = "\0"
+        mode = octalField(0, 8)
+        user = octalField(0, 8)
+        group = octalField(0, 8)
+        size = octalField(signed(text.ByteLen(data)), 12)
+        modified = octalField(0, 12)
+        userName = "\0"
+        groupName = "\0"
+        major = textField("")
+        minor = textField("")
+        magic = text.Copy(magic)
+        prefix = ""
+    }
+    const head = layOut(shape)
+    const body = bytes.FromText(data)
+    joinAll(head, body, zeros(unsigned(padding(signed(text.ByteLen(data))))))
+}
+
+fn joinAll(
+    first bytes.Bytes,
+    second bytes.Bytes,
+    third bytes.Bytes
+) own bytes.Bytes {
+    const total = lengthOf(first) + lengthOf(second) + lengthOf(third)
+    const builder = bytes.NewBuilder(total) else {
+        panic("tar: cannot allocate a buffer")
+    }
+    var out = builder
+    out.Write(first) else {
+        panic("tar: cannot join buffers")
+    }
+    out.Write(second) else {
+        panic("tar: cannot join buffers")
+    }
+    out.Write(third) else {
+        panic("tar: cannot join buffers")
+    }
+    const done = out.Finish() else {
+        panic("tar: cannot join buffers")
+    }
+    done
+}
+
+// What Go's allowedFormats finds for a header.
+struct formats {
+    ustar bool
+    pax bool
+    gnu bool
+    keys texts.List
+    values texts.List
+    reasons texts.List
+}
+
+fn noFormats() own formats {
+    own formats {
+        ustar = true
+        pax = true
+        gnu = true
+        keys = texts.NewList()
+        values = texts.NewList()
+        reasons = texts.NewList()
+    }
+}
+
+fn record(&found formats, key String, value String) void {
+    const at = found.keys.Find(key)
+    if at >= 0 {
+        found.values.Set(at, text.Copy(value))
+        return
+    }
+    found.keys.Append(text.Copy(key))
+    found.values.Append(text.Copy(value))
+}
+
+fn quoted(value String) String {
+    "\"" + value + "\""
+}
+
+fn checkText(
+    &found formats,
+    value String,
+    size u64,
+    name String,
+    key String
+) void {
+    const tooLong = text.ByteLen(value) > size
+    const longGNU = key == "path" || key == "linkpath"
+    if hasNUL(value) || (tooLong && !longGNU) {
+        found.reasons.Append("GNU cannot encode " + name + "=" + quoted(value))
+        found.gnu = false
+    }
+    if !isASCII(value) || tooLong {
+        const split = key == "path" && splitName(value).Len() == 2
+        if !split {
+            const reason = "USTAR cannot encode " + name + "=" + quoted(value)
+            found.reasons.Append($reason)
+            found.ustar = false
+        }
+        record(&found, key, value)
+    }
+}
+
+fn checkNumber(
+    &found formats,
+    value i64,
+    size u64,
+    name String,
+    key String
+) void {
+    if !fitsBase256(size, value) {
+        found.reasons.Append("GNU cannot encode " + name + "=" + decimal(value))
+        found.gnu = false
+    }
+    if fitsOctal(size, value) return
+    found.reasons.Append("USTAR cannot encode " + name + "=" + decimal(value))
+    found.ustar = false
+    if key == "" {
+        found.reasons.Append("PAX cannot encode " + name + "=" + decimal(value))
+        found.pax = false
+        return
+    }
+    record(&found, key, decimal(value))
+}
+
+fn checkTime(&found formats, seconds i64) void {
+    if !fitsBase256(12, seconds) {
+        found.gnu = false
+    }
+    if fitsOctal(12, seconds) return
+    found.ustar = false
+    record(&found, "mtime", decimal(seconds))
+}
+
+fn formatsOf(header Header, seconds i64) own formats {
+    var found = noFormats()
+    checkText(&found, header.Name, 100, "Name", "path")
+    checkText(&found, header.Linkname, 100, "Linkname", "linkpath")
+    checkText(&found, header.UserName, 32, "Uname", "uname")
+    checkText(&found, header.GroupName, 32, "Gname", "gname")
+    checkNumber(&found, header.Mode, 8, "Mode", "")
+    checkNumber(&found, header.User, 8, "Uid", "uid")
+    checkNumber(&found, header.Group, 8, "Gid", "gid")
+    checkNumber(&found, header.Size, 12, "Size", "size")
+    checkNumber(&found, header.DeviceMajor, 8, "Devmajor", "")
+    checkNumber(&found, header.DeviceMinor, 8, "Devminor", "")
+    checkTime(&found, seconds)
+    found
+}
+
+fn refused(reason String) Result<void, Error> {
+    .Err(.Encode("archive/tar: cannot encode header: " + reason))
+}
+
+// Checks what Go refuses whatever the format.
+fn validHeader(header Header) Result<void, Error> {
+    const name = text.Copy(header.Name)
+    const kind = header.Kind
+    const regular = kind == 48 || kind == 51 || kind == 52 || kind == 54 ||
+        kind == 83
+    const size = text.ByteLen(name)
+    const slash = size > 0 && texts.ByteAt(name, size - 1) == 47
+    if regular && slash {
+        return refused("filename may not have trailing slash")
+    }
+    if kind == 120 || kind == 76 || kind == 75 {
+        return refused(
+            "cannot manually encode TypeXHeader, TypeGNULongName, or " +
+            "TypeGNULongLink headers"
+        )
+    }
+    if !headerOnly(kind) && header.Size < 0 {
+        return refused("negative size on header-only type")
+    }
+    .Ok
+}
+
+// Writes the header blocks of an entry as Go's Writer.WriteHeader does
+// with no format asked for: the time rounded to the second, USTAR when it
+// can hold the header, else PAX, else GNU.
+fn Encode(header Header) Result<own bytes.Bytes, Error> {
+    var seconds = header.ModifiedSeconds
+    if header.ModifiedNanoseconds >= 500000000 {
+        seconds += 1
+    }
+    const found = formatsOf(header, seconds)
+    validHeader(header) else error {
+        return .Err(error)
+    }
+    if found.ustar return .Ok(ustarHeader(header, seconds))
+    if found.pax return .Ok(paxHeader(header, seconds, found))
+    if found.gnu return .Ok(gnuHeader(header, seconds))
+    var reason = "archive/tar: cannot encode header"
+    if found.reasons.Len() > 0 {
+        reason += ": " + texts.Join(found.reasons, "; and ")
+    }
+    .Err(.Encode(reason))
+}
+
+fn baseLayout(
+    header Header,
+    seconds i64,
+    name String,
+    linkname String,
+    magic String
+) layout {
+    layout {
+        kind = header.Kind
+        name = fieldText(name, 100)
+        linkname = fieldText(linkname, 100)
+        mode = octalField(header.Mode, 8)
+        user = octalField(header.User, 8)
+        group = octalField(header.Group, 8)
+        size = octalField(header.Size, 12)
+        modified = octalField(seconds, 12)
+        userName = fieldText(header.UserName, 32)
+        groupName = fieldText(header.GroupName, 32)
+        major = octalField(header.DeviceMajor, 8)
+        minor = octalField(header.DeviceMinor, 8)
+        magic = text.Copy(magic)
+        prefix = ""
+    }
+}
+
+fn ustarHeader(header Header, seconds i64) own bytes.Bytes {
+    const parts = splitName(header.Name)
+    var name = text.Copy(header.Name)
+    var prefix = ""
+    if parts.Len() == 2 {
+        prefix = fieldText(parts.At(0), 155)
+        name = text.Copy(parts.At(1))
+    }
+    var shape = baseLayout(header, seconds, name, header.Linkname, ustarMagic())
+    shape.prefix = prefix
+    layOut(shape)
+}
+
+fn paxHeader(header Header, seconds i64, found formats) own bytes.Bytes {
+    const order = found.keys.Sorted()
+    var data = ""
+    var index = 0
+    while index < order.Len() {
+        const key = order.At(index)
+        index += 1
+        data += paxRecord(key, found.values.At(found.keys.Find(key)))
+    }
+    const extension = rawFile(paxName(header.Name), data, 120, ustarMagic())
+    const shape = baseLayout(
+        header,
+        seconds,
+        toASCII(header.Name),
+        toASCII(header.Linkname),
+        ustarMagic()
+    )
+    var last = shape
+    last.userName = fieldText(toASCII(header.UserName), 32)
+    last.groupName = fieldText(toASCII(header.GroupName), 32)
+    const main = layOut(last)
+    joinAll(extension, main, zeros(0))
+}
+
+fn gnuHeader(header Header, seconds i64) own bytes.Bytes {
+    var long = zeros(0)
+    if text.ByteLen(header.Name) > 100 {
+        long = rawFile("././@LongLink", header.Name + "\0", 76, gnuMagic())
+    }
+    var link = zeros(0)
+    if text.ByteLen(header.Linkname) > 100 {
+        link = rawFile("././@LongLink", header.Linkname + "\0", 75, gnuMagic())
+    }
+    const magic = gnuMagic()
+    var shape = baseLayout(header, seconds, header.Name, header.Linkname, magic)
+    shape.mode = numericField(header.Mode, 8)
+    shape.user = numericField(header.User, 8)
+    shape.group = numericField(header.Group, 8)
+    shape.size = numericField(header.Size, 12)
+    shape.modified = numericField(seconds, 12)
+    shape.major = numericField(header.DeviceMajor, 8)
+    shape.minor = numericField(header.DeviceMinor, 8)
+    const main = layOut(shape)
+    joinAll(long, link, main)
+}
+
+// Keeps track of an archive being written, as Go's tar.Writer does, and
+// hands back the bytes to put out.
+struct Writer {
+    // Counts the bytes of content still owed to the current entry.
+    Remaining i64
+    // Counts the zero bytes that close the current entry.
+    Pad i64
+
+    // Gives the bytes that close the previous entry and open the next.
+    fn Next(&self, header Header) Result<own bytes.Bytes, Error> {
+        if self.Remaining > 0 return .Err(.Missed(self.Remaining))
+        const encoded = Encode(header) else error {
+            return .Err(error)
+        }
+        var size = header.Size
+        if headerOnly(header.Kind) {
+            size = 0
+        }
+        const close = zeros(unsigned(self.Pad))
+        self.Remaining = size
+        self.Pad = padding(size)
+        .Ok(joinAll(close, encoded, zeros(0)))
+    }
+
+    // Takes note of content written to the current entry; content beyond
+    // its size is refused.
+    fn Accept(&self, count u64) Result<void, Error> {
+        const wide = i64.From(count) else {
+            return .Err(.TooLong)
+        }
+        if wide > self.Remaining {
+            self.Remaining = 0
+            return .Err(.TooLong)
+        }
+        self.Remaining -= wide
+        .Ok
+    }
+
+    // Gives the bytes that end the archive: the last padding and two
+    // zero blocks.
+    fn Close(&self) Result<own bytes.Bytes, Error> {
+        if self.Remaining > 0 return .Err(.Missed(self.Remaining))
+        const end = zeros(unsigned(self.Pad) + 1024)
+        self.Pad = 0
+        .Ok(end)
+    }
+}
+
+// Starts writing an archive.
+fn NewWriter() Writer {
+    Writer { Remaining = 0 Pad = 0 }
+}

@@ -1,0 +1,827 @@
+package tar
+
+import std.bytes
+import std.text
+import texts
+
+// Gives the bytes of an archive to a Reader, at most count at a time; an
+// empty result means the archive has ended.
+contract Source {
+    // Reads at most count bytes.
+    fn Read(&self, count u64) Result<own bytes.Bytes, String>
+}
+
+fn lengthOf(content bytes.Bytes) u64 {
+    const length = content.Len() else {
+        return 0
+    }
+    length
+}
+
+// What a full read found: the bytes and whether there were as many as
+// asked for.
+struct taken {
+    content own bytes.Bytes
+    whole bool
+}
+
+fn readFull(&source Source, count u64) Result<own taken, Error> {
+    const builder = bytes.NewBuilder(count) else {
+        return .Err(.Source("tar: cannot allocate a buffer"))
+    }
+    var out = builder
+    var have u64 = 0
+    while have < count {
+        const part = source.Read(count - have) else reason {
+            return .Err(.Source(reason))
+        }
+        const length = lengthOf(part)
+        if length == 0 break
+        out.Write(part) else {
+            return .Err(.Source("tar: cannot grow a buffer"))
+        }
+        have += length
+    }
+    const content = out.Finish() else {
+        return .Err(.Source("tar: cannot finish a buffer"))
+    }
+    .Ok(own taken { content = content whole = have == count })
+}
+
+fn allZero(content bytes.Bytes) bool {
+    var index u64 = 0
+    const length = lengthOf(content)
+    while index < length {
+        const code = content.At(index) else {
+            return false
+        }
+        if code != 0 return false
+        index += 1
+    }
+    true
+}
+
+// Reads the fields of a header block as Go's parser does, keeping the
+// first error.
+struct parser {
+    block own bytes.Bytes
+    failed bool
+
+    fn at(self, index u64) u64 {
+        const code = self.block.At(index) else {
+            return 0
+        }
+        code
+    }
+
+    fn text(&self, start u64, size u64) String {
+        var end = start
+        while end < start + size && self.at(end) != 0 {
+            end += 1
+        }
+        textOf(&self, start, end)
+    }
+
+    fn octal(&self, start u64, size u64) i64 {
+        var first = start
+        var last = start + size
+        while first < last && blankByte(self.at(first)) {
+            first += 1
+        }
+        while last > first && blankByte(self.at(last - 1)) {
+            last -= 1
+        }
+        if first == last return 0
+        var stop = first
+        while stop < last && self.at(stop) != 0 {
+            stop += 1
+        }
+        match self.octalDigits(first, stop) {
+            Some(value): value
+            None: {
+                self.failed = true
+                0
+            }
+        }
+    }
+
+    fn octalDigits(self, first u64, stop u64) Option<i64> {
+        if stop == first return .None
+        var value u64 = 0
+        var index = first
+        while index < stop {
+            const code = self.at(index)
+            if code < 48 || code > 55 || value > 2305843009213693951 {
+                return .None
+            }
+            value = value * 8 + (code - 48)
+            index += 1
+        }
+        if value > 9223372036854775807 return .None
+        .Some(signed(value))
+    }
+
+    fn numeric(&self, start u64, size u64) i64 {
+        const first = self.at(start)
+        if (first & 128) == 0 return self.octal(start, size)
+        var invert u64 = 0
+        if (first & 64) != 0 {
+            invert = 255
+        }
+        var value u64 = 0
+        var index u64 = 0
+        while index < size {
+            var code = self.at(start + index) ^ invert
+            if index == 0 {
+                code = code & 127
+            }
+            if (value >> 56) > 0 {
+                self.failed = true
+                return 0
+            }
+            value = (value << 8) | code
+            index += 1
+        }
+        if (value >> 63) > 0 {
+            self.failed = true
+            return 0
+        }
+        if invert == 255 return 0 - signed(value) - 1
+        signed(value)
+    }
+}
+
+fn blankByte(code u64) bool {
+    code == 32 || code == 0
+}
+
+fn textOf(&reader parser, start u64, end u64) String {
+    if end <= start return ""
+    const part = reader.block.Slice(start, end) else {
+        reader.failed = true
+        return ""
+    }
+    const value = part.Text() else {
+        reader.failed = true
+        return ""
+    }
+    value
+}
+
+fn sameText(reader parser, start u64, value String) bool {
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        if reader.at(start + index) != texts.ByteAt(value, index) return false
+        index += 1
+    }
+    true
+}
+
+// Which header layout a block has, as Go's getFormat guesses it.
+enum layoutKind {
+    unknown
+    v7
+    ustar
+    gnu
+    star
+}
+
+// Reports whether a block's checksum field holds the sum of its bytes,
+// unsigned as POSIX says or signed as old Sun tar wrote it.
+fn checksumMatches(reader parser, stored i64) bool {
+    var unsignedSum i64 = 0
+    var signedSum i64 = 0
+    var index u64 = 0
+    while index < 512 {
+        var code = reader.at(index)
+        if index >= 148 && index < 156 {
+            code = 32
+        }
+        unsignedSum += signed(code)
+        signedSum += signed(code)
+        if code >= 128 {
+            signedSum -= 256
+        }
+        index += 1
+    }
+    stored == unsignedSum || stored == signedSum
+}
+
+fn layoutOf(&reader parser) layoutKind {
+    const stored = reader.octal(148, 8)
+    if reader.failed || !checksumMatches(reader, stored) return .unknown
+    const ustar = sameText(reader, 257, "ustar\0")
+    if ustar && sameText(reader, 508, "tar\0") return .star
+    if ustar return .ustar
+    if sameText(reader, 257, "ustar  \0") return .gnu
+    .v7
+}
+
+fn readHeader(&reader parser, kind layoutKind) Header {
+    var header = Empty()
+    header.Kind = reader.at(156)
+    header.Name = reader.text(0, 100)
+    header.Linkname = reader.text(157, 100)
+    header.Size = reader.numeric(124, 12)
+    header.Mode = reader.numeric(100, 8)
+    header.User = reader.numeric(108, 8)
+    header.Group = reader.numeric(116, 8)
+    header.ModifiedSeconds = reader.numeric(136, 12)
+    match kind {
+        v7: {
+            return header
+        }
+        _: {}
+    }
+    header.UserName = reader.text(265, 32)
+    header.GroupName = reader.text(297, 32)
+    header.DeviceMajor = reader.numeric(329, 8)
+    header.DeviceMinor = reader.numeric(337, 8)
+    var prefix = ""
+    match kind {
+        ustar: {
+            prefix = reader.text(345, 155)
+        }
+        star: {
+            prefix = reader.text(345, 131)
+        }
+        gnu: {
+            prefix = gnuPrefix(&reader)
+        }
+        _: {}
+    }
+    if prefix != "" {
+        header.Name = prefix + "/" + header.Name
+    }
+    header
+}
+
+// Reads the access and change times of a GNU header only to see whether
+// they are sound; a header whose times are not is taken as a buggy one
+// with a USTAR prefix, as Go does.
+fn gnuPrefix(&reader parser) String {
+    const before = reader.failed
+    if reader.at(345) != 0 {
+        reader.numeric(345, 12)
+    }
+    if reader.at(357) != 0 {
+        reader.numeric(357, 12)
+    }
+    if reader.failed == before return ""
+    reader.failed = before
+    const prefix = reader.text(345, 155)
+    if isASCII(prefix) return prefix
+    ""
+}
+
+fn isDigit(code u64) bool {
+    code >= 48 && code <= 57
+}
+
+// Reads the digits after the point of a PAX time as nanoseconds: the
+// first nine count, the rest must be digits too.
+fn nanosecondsOf(fraction String) Result<i64, Error> {
+    var nanoseconds i64 = 0
+    var place u64 = 0
+    const size = text.ByteLen(fraction)
+    while place < 9 || place < size {
+        var digit i64 = 0
+        if place < size {
+            const code = texts.ByteAt(fraction, place)
+            if !isDigit(code) return .Err(.Header)
+            digit = signed(code - 48)
+        }
+        if place < 9 {
+            nanoseconds = nanoseconds * 10 + digit
+        }
+        place += 1
+    }
+    .Ok(nanoseconds)
+}
+
+// Parses a PAX time as Go's parsePAXTime does.
+fn paxTime(value String) Result<Header, Error> {
+    var header = Empty()
+    const halves = texts.Cut(value, ".")
+    const seconds = text.Copy(halves.Before)
+    const fraction = text.Copy(halves.After)
+    const whole = parseDecimal(seconds) else error {
+        return .Err(error)
+    }
+    header.ModifiedSeconds = whole
+    if fraction == "" return .Ok(header)
+    const nanoseconds = nanosecondsOf(fraction) else error {
+        return .Err(error)
+    }
+    const negative = texts.ByteAt(seconds, 0) == 45
+    if negative && nanoseconds > 0 {
+        header.ModifiedSeconds = whole - 1
+        header.ModifiedNanoseconds = 1000000000 - nanoseconds
+        return .Ok(header)
+    }
+    header.ModifiedNanoseconds = nanoseconds
+    .Ok(header)
+}
+
+fn unsignedDecimal(value String, from u64) Option<u64> {
+    const size = text.ByteLen(value)
+    if from == size return .None
+    var out u64 = 0
+    var index = from
+    while index < size {
+        const code = texts.ByteAt(value, index)
+        if !isDigit(code) || out > 922337203685477580 return .None
+        out = out * 10 + (code - 48)
+        index += 1
+    }
+    .Some(out)
+}
+
+// Parses a signed decimal number as strconv.ParseInt with 64 bits does.
+fn parseDecimal(value String) Result<i64, Error> {
+    const sign = texts.ByteAt(value, 0)
+    const negative = sign == 45
+    var from u64 = 0
+    if sign == 43 || negative {
+        from = 1
+    }
+    const magnitude = unsignedDecimal(value, from)
+    match magnitude {
+        None: .Err(.Header)
+        Some(out): {
+            if !negative && out > 9223372036854775807 return .Err(.Header)
+            if !negative return .Ok(signed(out))
+            if out > 9223372036854775808 return .Err(.Header)
+            if out == 9223372036854775808 {
+                return .Ok(0 - 9223372036854775807 - 1)
+            }
+            .Ok(0 - signed(out))
+        }
+    }
+}
+
+// The records of a PAX header, in the order they came.
+struct records {
+    keys texts.List
+    values texts.List
+
+    fn put(&self, key String, value String) void {
+        const at = self.keys.Find(key)
+        if at >= 0 {
+            self.values.Set(at, text.Copy(value))
+            return
+        }
+        self.keys.Append(text.Copy(key))
+        self.values.Append(text.Copy(value))
+    }
+}
+
+fn noRecords() own records {
+    own records { keys = texts.NewList() values = texts.NewList() }
+}
+
+fn validRecord(key String, value String) bool {
+    if key == "" || text.Contains(key, "=") return false
+    const named = key == "path" || key == "linkpath" || key == "uname" ||
+        key == "gname"
+    if named return !hasNUL(value)
+    !hasNUL(key)
+}
+
+// One PAX record and where the next begins.
+struct entry {
+    key String
+    value String
+    end u64
+}
+
+fn indexOf(value String, code u64) u64 {
+    var index u64 = 0
+    while index < text.ByteLen(value) && texts.ByteAt(value, index) != code {
+        index += 1
+    }
+    index
+}
+
+// Reads the record at the start of a PAX header, as Go's parsePAXRecord
+// does.
+fn nextRecord(rest String) Result<entry, Error> {
+    const space = indexOf(rest, 32)
+    if space == text.ByteLen(rest) return .Err(.Header)
+    const size = parseDecimal(texts.Slice(rest, 0, space)) else {
+        return .Err(.Header)
+    }
+    if size < 5 || size > signed(text.ByteLen(rest)) return .Err(.Header)
+    const end = unsigned(size)
+    if end <= space + 1 || texts.ByteAt(rest, end - 1) != 10 {
+        return .Err(.Header)
+    }
+    const line = texts.Slice(rest, space + 1, end - 1)
+    const equals = indexOf(line, 61)
+    if equals == text.ByteLen(line) return .Err(.Header)
+    const key = texts.Slice(line, 0, equals)
+    const value = texts.Slice(line, equals + 1, text.ByteLen(line))
+    if !validRecord(key, value) return .Err(.Header)
+    .Ok(entry { key = key value = value end = end })
+}
+
+// Counts the GNU sparse map records, which must alternate offset and
+// length and hold no comma.
+struct sparse {
+    offsets i32
+    lengths i32
+
+    fn take(&self, key String, value String) Result<bool, Error> {
+        const offset = key == "GNU.sparse.offset"
+        const length = key == "GNU.sparse.numbytes"
+        if !offset && !length return .Ok(false)
+        if text.Contains(value, ",") return .Err(.Header)
+        if offset && self.offsets != self.lengths return .Err(.Header)
+        if length && self.offsets != self.lengths + 1 return .Err(.Header)
+        if offset {
+            self.offsets += 1
+        }
+        if length {
+            self.lengths += 1
+        }
+        .Ok(true)
+    }
+}
+
+// Parses the records of a PAX header as Go's parsePAX does.
+fn parseRecords(data String) Result<own records, Error> {
+    var found = noRecords()
+    var rest = text.Copy(data)
+    var map = sparse { offsets = 0 lengths = 0 }
+    while rest != "" {
+        const record = nextRecord(rest) else error {
+            return .Err(error)
+        }
+        rest = texts.Slice(rest, record.end, text.ByteLen(rest))
+        const mapped = map.take(record.key, record.value) else error {
+            return .Err(error)
+        }
+        if !mapped {
+            found.put(record.key, record.value)
+        }
+    }
+    .Ok(found)
+}
+
+// Applies PAX records to a header as Go's mergePAX does.
+fn mergeRecords(&header Header, found records) Result<void, Error> {
+    var index = 0
+    while index < found.keys.Len() {
+        const key = found.keys.At(index)
+        const value = found.values.At(index)
+        index += 1
+        if value == "" continue
+        match mergeOne(&header, key, value) {
+            Ok: {}
+            Err(error): {
+                return .Err(error)
+            }
+        }
+    }
+    .Ok
+}
+
+fn mergeText(&header Header, key String, value String) bool {
+    const copied = text.Copy(value)
+    if key == "path" {
+        header.Name = copied
+        return true
+    }
+    if key == "linkpath" {
+        header.Linkname = copied
+        return true
+    }
+    if key == "uname" {
+        header.UserName = copied
+        return true
+    }
+    if key == "gname" {
+        header.GroupName = copied
+        return true
+    }
+    false
+}
+
+fn mergeNumber(&header Header, key String, value String) Result<void, Error> {
+    const number = parseDecimal(value) else error {
+        return .Err(error)
+    }
+    if key == "uid" {
+        header.User = number
+    }
+    if key == "gid" {
+        header.Group = number
+    }
+    if key == "size" {
+        header.Size = number
+    }
+    .Ok
+}
+
+fn mergeOne(&header Header, key String, value String) Result<void, Error> {
+    if mergeText(&header, key, value) return .Ok
+    if key == "uid" || key == "gid" || key == "size" {
+        return mergeNumber(&header, key, value)
+    }
+    if key != "mtime" && key != "atime" && key != "ctime" return .Ok
+    const time = paxTime(value) else error {
+        return .Err(error)
+    }
+    if key == "mtime" {
+        header.ModifiedSeconds = time.ModifiedSeconds
+        header.ModifiedNanoseconds = time.ModifiedNanoseconds
+    }
+    .Ok
+}
+
+// Reads an archive entry by entry, as Go's tar.Reader does.
+struct Reader {
+    // Counts the content bytes of the current entry not read yet.
+    Remaining i64
+    // Counts the padding after the current entry.
+    Pad i64
+    // Tells that the archive has ended.
+    Ended bool
+    // Tells that an error stopped the reader.
+    Failed bool
+    // Holds that error.
+    Failure Error
+
+    // Moves to the next entry and gives its header, or None at the end
+    // of the archive. Content not read is skipped.
+    fn Next(&self, &source Source) Result<Option<Header>, Error> {
+        if self.Failed return .Err(copyError(self.Failure))
+        if self.Ended return .Ok(.None)
+        const result = nextEntry(&self, &source)
+        match result {
+            Ok(found): {
+                match found {
+                    Some(header): .Ok(.Some(header))
+                    None: {
+                        self.Ended = true
+                        .Ok(.None)
+                    }
+                }
+            }
+            Err(error): {
+                self.Failed = true
+                self.Failure = copyError(error)
+                .Err(error)
+            }
+        }
+    }
+
+    // Reads at most count bytes of the current entry's content; an empty
+    // result means it has all been read.
+    fn Read(&self, &source Source, count u64) Result<own bytes.Bytes, Error> {
+        var want = count
+        if signed(want) > self.Remaining {
+            want = unsigned(self.Remaining)
+        }
+        if want == 0 return .Ok(zeros(0))
+        const part = source.Read(want) else reason {
+            return .Err(.Source(reason))
+        }
+        const length = lengthOf(part)
+        if length == 0 return .Err(.UnexpectedEnd)
+        self.Remaining -= signed(length)
+        .Ok(part)
+    }
+}
+
+// Starts reading an archive.
+fn NewReader() Reader {
+    Reader {
+        Remaining = 0
+        Pad = 0
+        Ended = false
+        Failed = false
+        Failure = .Header
+    }
+}
+
+fn copyError(error Error) Error {
+    match error {
+        Header: .Header
+        FieldTooLong: .FieldTooLong
+        UnexpectedEnd: .UnexpectedEnd
+        TooLong: .TooLong
+        Missed(count): .Missed(count)
+        Encode(reason): .Encode(text.Copy(reason))
+        Source(reason): .Source(text.Copy(reason))
+    }
+}
+
+fn skip(&source Source, count i64) Result<bool, Error> {
+    var left = count
+    while left > 0 {
+        var step u64 = 65536
+        if signed(step) > left {
+            step = unsigned(left)
+        }
+        const part = source.Read(step) else reason {
+            return .Err(.Source(reason))
+        }
+        const length = lengthOf(part)
+        if length == 0 return .Ok(false)
+        left -= signed(length)
+    }
+    .Ok(true)
+}
+
+fn setEntry(&reader Reader, header Header) Result<void, Error> {
+    var size = header.Size
+    if headerOnly(header.Kind) {
+        size = 0
+    }
+    if size < 0 return .Err(.Header)
+    reader.Remaining = size
+    reader.Pad = padding(size)
+    .Ok
+}
+
+fn special(&reader Reader, &source Source) Result<String, Error> {
+    const limit i64 = 1048576
+    var want = reader.Remaining
+    if want > limit + 1 {
+        want = limit + 1
+    }
+    const got = readFull(&source, unsigned(want)) else error {
+        return .Err(error)
+    }
+    reader.Remaining -= signed(lengthOf(got.content))
+    if lengthOf(got.content) > unsigned(limit) return .Err(.FieldTooLong)
+    if !got.whole return .Err(.UnexpectedEnd)
+    const value = got.content.Text() else {
+        return .Err(.Header)
+    }
+    .Ok(value)
+}
+
+fn cutAtNUL(value String) String {
+    var index u64 = 0
+    while index < text.ByteLen(value) {
+        if texts.ByteAt(value, index) == 0 return texts.Slice(value, 0, index)
+        index += 1
+    }
+    text.Copy(value)
+}
+
+// Skips what is left of the current entry and reads the next header
+// block, or None at the end of the archive.
+fn nextBlock(
+    &reader Reader,
+    &source Source
+) Result<Option<own bytes.Bytes>, Error> {
+    const skipped = skip(&source, reader.Remaining) else error {
+        return .Err(error)
+    }
+    if !skipped return .Err(.UnexpectedEnd)
+    reader.Remaining = 0
+    const padded = readFull(&source, unsigned(reader.Pad)) else error {
+        return .Err(error)
+    }
+    if !padded.whole return .Ok(.None)
+    reader.Pad = 0
+    const first = readFull(&source, 512) else error {
+        return .Err(error)
+    }
+    if lengthOf(first.content) == 0 return .Ok(.None)
+    if !first.whole return .Err(.UnexpectedEnd)
+    if allZero(first.content) return afterZero(&source)
+    const copied = first.content.Copy() else {
+        return .Err(.Source("tar: cannot copy a block"))
+    }
+    .Ok(.Some(copied))
+}
+
+// Reads the block after a zero block: the end of the archive when it is
+// zero or missing, a malformed header otherwise.
+fn afterZero(&source Source) Result<Option<own bytes.Bytes>, Error> {
+    const second = readFull(&source, 512) else error {
+        return .Err(error)
+    }
+    if lengthOf(second.content) == 0 return .Ok(.None)
+    if !second.whole return .Err(.UnexpectedEnd)
+    if allZero(second.content) return .Ok(.None)
+    .Err(.Header)
+}
+
+fn parsedHeader($content own bytes.Bytes) Result<Header, Error> {
+    var reading = own parser { block = content failed = false }
+    const kind = layoutOf(&reading)
+    match kind {
+        unknown: {
+            return .Err(.Header)
+        }
+        _: {}
+    }
+    const header = readHeader(&reading, kind)
+    if reading.failed return .Err(.Header)
+    .Ok(header)
+}
+
+fn globalHeader(header Header, parsed records) Result<Header, Error> {
+    var merged = copyHeader(header)
+    mergeRecords(&merged, parsed) else error {
+        return .Err(error)
+    }
+    var global = Empty()
+    global.Name = text.Copy(merged.Name)
+    global.Kind = 103
+    global.ModifiedSeconds = 0 - 62135596800
+    .Ok(global)
+}
+
+// What the meta entries before a file said about it.
+struct pendingMeta {
+    found own records
+    longName String
+    longLink String
+}
+
+fn finalHeader(header Header, meta pendingMeta) Result<Header, Error> {
+    var out = copyHeader(header)
+    mergeRecords(&out, meta.found) else error {
+        return .Err(error)
+    }
+    if meta.longName != "" {
+        out.Name = text.Copy(meta.longName)
+    }
+    if meta.longLink != "" {
+        out.Linkname = text.Copy(meta.longLink)
+    }
+    if out.Kind != 0 return .Ok(out)
+    const size = text.ByteLen(out.Name)
+    out.Kind = 48
+    if size > 0 && texts.ByteAt(out.Name, size - 1) == 47 {
+        out.Kind = 53
+    }
+    .Ok(out)
+}
+
+fn nextEntry(&reader Reader, &source Source) Result<Option<Header>, Error> {
+    var meta = own pendingMeta {
+        found = noRecords()
+        longName = ""
+        longLink = ""
+    }
+    while true {
+        const block = nextBlock(&reader, &source) else error {
+            return .Err(error)
+        }
+        var content = zeros(0)
+        match block {
+            None: {
+                return .Ok(.None)
+            }
+            Some(found): {
+                content = found
+            }
+        }
+        const header = parsedHeader($content) else error {
+            return .Err(error)
+        }
+        setEntry(&reader, header) else error {
+            return .Err(error)
+        }
+        const kind = header.Kind
+        if kind == 120 || kind == 103 || kind == 76 || kind == 75 {
+            const data = special(&reader, &source) else error {
+                return .Err(error)
+            }
+            if kind == 76 {
+                meta.longName = cutAtNUL(data)
+                continue
+            }
+            if kind == 75 {
+                meta.longLink = cutAtNUL(data)
+                continue
+            }
+            const parsed = parseRecords(data) else error {
+                return .Err(error)
+            }
+            if kind == 103 {
+                const global = globalHeader(header, parsed) else error {
+                    return .Err(error)
+                }
+                return .Ok(.Some(global))
+            }
+            meta.found = parsed
+            continue
+        }
+        const final = finalHeader(header, meta) else error {
+            return .Err(error)
+        }
+        setEntry(&reader, final) else error {
+            return .Err(error)
+        }
+        return .Ok(.Some(final))
+    }
+    .Ok(.None)
+}

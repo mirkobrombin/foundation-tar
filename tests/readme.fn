@@ -1,0 +1,51 @@
+package tar
+
+import std.bytes
+import std.text
+
+fn archived(name String, content bytes.Bytes) Result<own bytes.Bytes, Error> {
+    const size = content.Len() else {
+        return .Err(.TooLong)
+    }
+    const wide = i64.From(size) else {
+        return .Err(.TooLong)
+    }
+    var writer = NewWriter()
+    var header = Empty()
+    header.Name = text.Copy(name)
+    header.Mode = 420
+    header.Size = wide
+    const head = writer.Next(header) else error {
+        return .Err(error)
+    }
+    writer.Accept(size) else error {
+        return .Err(error)
+    }
+    const end = writer.Close() else error {
+        return .Err(error)
+    }
+    const builder = bytes.NewBuilder(size + 8192) else {
+        return .Err(.TooLong)
+    }
+    var out = builder
+    out.Write(head) else {
+        return .Err(.TooLong)
+    }
+    out.Write(content) else {
+        return .Err(.TooLong)
+    }
+    out.Write(end) else {
+        return .Err(.TooLong)
+    }
+    const done = out.Finish() else {
+        return .Err(.TooLong)
+    }
+    .Ok(done)
+}
+
+test "the example in the README archives a file" {
+    const made = archived("hello.txt", bytes.FromText("hello")) else error {
+        panic(Describe(error))
+    }
+    expect(lengthOf(made) == 2048)
+}

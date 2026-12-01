@@ -1,0 +1,231 @@
+package tar
+
+import std.bytes
+import std.fs
+import texts
+
+fn plain(value String) String {
+    if value == "-" return ""
+    const raw = texts.FromHex(value) else {
+        panic("bad hex in the Go cases")
+    }
+    const decoded = raw.Text() else {
+        panic("bad text in the Go cases")
+    }
+    decoded
+}
+
+fn number(value String) i64 {
+    const parsed = parseDecimal(value) else {
+        panic("bad number in the Go cases: " + value)
+    }
+    parsed
+}
+
+fn goCases() texts.List {
+    const content = fs.ReadTextSync("testdata/go.txt", 4194304) else {
+        panic("cannot read testdata/go.txt")
+    }
+    texts.Lines(content)
+}
+
+fn headerFrom(fields texts.List) Header {
+    var header = Empty()
+    header.Name = plain(fields.At(2))
+    header.Linkname = plain(fields.At(3))
+    header.Kind = unsigned(number(fields.At(4)))
+    header.Mode = number(fields.At(5))
+    header.Size = number(fields.At(6))
+    header.User = number(fields.At(7))
+    header.Group = number(fields.At(8))
+    header.ModifiedSeconds = number(fields.At(9))
+    header.ModifiedNanoseconds = number(fields.At(10))
+    header.UserName = plain(fields.At(11))
+    header.GroupName = plain(fields.At(12))
+    header.DeviceMajor = number(fields.At(13))
+    header.DeviceMinor = number(fields.At(14))
+    header
+}
+
+fn encoded(header Header) String {
+    match Encode(header) {
+        Ok(data): "ok " + texts.Hex(data)
+        Err(error): "error " + texts.Hex(bytes.FromText(Describe(error)))
+    }
+}
+
+test "headers are encoded as Go encodes them" {
+    const lines = goCases()
+    var index = 0
+    var checked = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() == 0 || fields.At(0) != "encode" continue
+        const want = fields.At(15) + " " + fields.At(16)
+        const got = encoded(headerFrom(fields))
+        if got != want {
+            panic(fields.At(1) + ": got " + got)
+        }
+        checked += 1
+    }
+    expect(checked == 20)
+}
+
+// Hands out an archive a few bytes at a time.
+struct Chunks implements Source {
+    // Holds the archive.
+    Data own bytes.Bytes
+    // Counts the bytes handed out.
+    At u64
+    // Caps the bytes of one read.
+    Step u64
+
+    // Hands out the next few bytes.
+    fn Read(&self, count u64) Result<own bytes.Bytes, String> {
+        const length = lengthOf(self.Data)
+        var end = self.At + count
+        if end > self.At + self.Step {
+            end = self.At + self.Step
+        }
+        if end > length {
+            end = length
+        }
+        const part = self.Data.Slice(self.At, end) else {
+            return .Err("slice")
+        }
+        self.At = end
+        .Ok(part)
+    }
+}
+
+fn describeEntry(header Header, content String) String {
+    "entry " + hexOf(header.Name) + " " + hexOf(header.Linkname) + " " +
+        decimal(signed(header.Kind)) + " " + decimal(header.Mode) + " " +
+        decimal(header.Size) + " " + decimal(header.User) + " " +
+        decimal(header.Group) + " " + hexOf(header.UserName) + " " +
+        hexOf(header.GroupName) + " " + decimal(header.ModifiedSeconds) + " " +
+        decimal(header.ModifiedNanoseconds) + " " +
+        decimal(header.DeviceMajor) + " " + decimal(header.DeviceMinor) + " " +
+        hexOf(content)
+}
+
+fn hexOf(value String) String {
+    if value == "" return "-"
+    texts.Hex(bytes.FromText(value))
+}
+
+fn failure(error Error) String {
+    "error " + texts.Hex(bytes.FromText(Describe(error)))
+}
+
+fn contentOf(&reader Reader, &source Chunks) Result<String, Error> {
+    var out = ""
+    while true {
+        const part = reader.Read(&source, 5) else error {
+            return .Err(error)
+        }
+        if lengthOf(part) == 0 break
+        const piece = part.Text() else {
+            panic("content is not text")
+        }
+        out += piece
+    }
+    .Ok(out)
+}
+
+fn readAll(data String, step u64) texts.List {
+    const raw = texts.FromHex(data) else {
+        panic("bad archive hex")
+    }
+    var source = own Chunks { Data = raw At = 0 Step = step }
+    var reader = NewReader()
+    var out = texts.NewList()
+    while true {
+        const next = reader.Next(&source) else error {
+            out.Append(failure(error))
+            return out
+        }
+        match next {
+            None: {
+                out.Append("end")
+                return out
+            }
+            Some(header): {
+                match contentOf(&reader, &source) {
+                    Ok(content): out.Append(describeEntry(header, content))
+                    Err(error): {
+                        out.Append(failure(error))
+                        return out
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn checkDecoding(step u64) i32 {
+    const lines = goCases()
+    var index = 0
+    var checked = 0
+    while index < lines.Len() {
+        const fields = texts.Fields(lines.At(index))
+        index += 1
+        if fields.Len() == 0 || fields.At(0) != "decode" continue
+        const got = readAll(fields.At(2), step)
+        var at = 0
+        while at < got.Len() {
+            if lines.At(index + at) != got.At(at) {
+                panic(fields.At(1) + ": got " + got.At(at))
+            }
+            at += 1
+        }
+        checked += 1
+    }
+    checked
+}
+
+test "archives are read as Go reads them" {
+    expect(checkDecoding(512) == 17)
+    expect(checkDecoding(7) == 17)
+}
+
+test "a writer pads entries and ends the archive" {
+    var writer = NewWriter()
+    var header = Empty()
+    header.Name = "one.txt"
+    header.Size = 600
+    header.Mode = 420
+    header.ModifiedSeconds = 1700000000
+    const first = writer.Next(header) else {
+        panic("next")
+    }
+    expect(lengthOf(first) == 512)
+    match writer.Close() {
+        Ok(end): expect(false)
+        Err(error): {
+            const want = "archive/tar: missed writing 600 bytes"
+            expect(Describe(error) == want)
+        }
+    }
+    writer.Accept(600) else {
+        panic("accept")
+    }
+    match writer.Accept(1) {
+        Ok: expect(false)
+        Err(error): expect(Describe(error) == "archive/tar: write too long")
+    }
+    var directory = Empty()
+    directory.Name = "two/"
+    directory.Kind = DirectoryKind()
+    directory.Size = 10
+    const second = writer.Next(directory) else {
+        panic("next")
+    }
+    expect(lengthOf(second) == 424 + 512)
+    const end = writer.Close() else {
+        panic("close")
+    }
+    expect(lengthOf(end) == 1024)
+}
